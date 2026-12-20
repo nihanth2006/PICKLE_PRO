@@ -1,0 +1,1107 @@
+import { createUniqueRealtimeTopic, isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  AppNotification,
+  AuditLogEntry,
+  BatchDateHistoryEntry,
+  BatchMaterialReturn,
+  BatchPackagingLine,
+  BatchQualityCheckItem,
+  BatchStatusHistoryEntry,
+  BatchTimelineEvent,
+  ChatMessage,
+  Conversation,
+  FinishedBatchInventoryLot,
+  FinishedGoodSku,
+  FpoMarketplaceQuote,
+  FpoProductListing,
+  FpoQuoteStatus,
+  FpoRankingResult,
+  FpoRequestRecipient,
+  InvoiceRecord,
+  ManufacturerComplaint,
+  ManufacturerInventoryLot,
+  ManufacturerListingMatch,
+  NotebookDigitizationRecord,
+  PickleRecipe,
+  PlantEmployee,
+  ProcurementNotification,
+  ProcurementRequirement,
+  ProductionBatch,
+  QualityRecord,
+  QuotationRequest,
+  RegisteredFpoRecord,
+  Role,
+  ShipmentTracking,
+  SplitAllocationPlan,
+  SupplierIngredient,
+  SupplierOrder,
+  WholesaleShopProspect,
+  RepackagingJob,
+  WholesaleOffer,
+  WholesaleOrder,
+} from '@/types';
+import {
+  dedupeById,
+  extractMatchedListingId,
+  mergeListingsIntoFpoInventory,
+  selectDispatchableRankings,
+} from '@/services/procurementWorkflow';
+
+import { invokeSupabaseEdgeFunction } from '@/services/newSupabaseEdgeClient';
+
+async function callProcurementEdge<T = any>(
+  action: string,
+  payload: Record<string, any> = {}
+): Promise<{ ok: boolean; data?: T; error?: string; unavailable?: boolean }> {
+  if (!supabase) {
+    return { ok: false, unavailable: true };
+  }
+  const res = await invokeSupabaseEdgeFunction<T>('new-procurement', {
+    action,
+    ...payload,
+  });
+  if (!res.ok) {
+    if (res.status === 404 || res.status === 503 || res.status === 0) {
+      return { ok: false, unavailable: true, error: res.error };
+    }
+    return { ok: false, error: res.error ?? 'Procurement Edge Function error' };
+  }
+  return { ok: true, data: res.data };
+}
+
+export interface B2BSyncPayload {
+  supplierIngredients?: SupplierIngredient[];
+  quotations?: QuotationRequest[];
+  supplierOrders?: SupplierOrder[];
+  shipments?: ShipmentTracking[];
+  qualityRecords?: QualityRecord[];
+  invoices?: InvoiceRecord[];
+  batches?: ProductionBatch[];
+  pickleRecipes?: PickleRecipe[];
+  inventoryLots?: ManufacturerInventoryLot[];
+  plantEmployees?: PlantEmployee[];
+  finishedGoods?: FinishedGoodSku[];
+  finishedInventoryLots?: FinishedBatchInventoryLot[];
+  digitizedNotebooks?: NotebookDigitizationRecord[];
+  manufacturerComplaints?: ManufacturerComplaint[];
+  auditLogs?: AuditLogEntry[];
+  conversations?: Conversation[];
+  chatMessages?: ChatMessage[];
+  notifications?: AppNotification[];
+  procurementRequests?: ProcurementRequirement[];
+  myFpoListings?: FpoProductListing[];
+  marketplaceListings?: FpoProductListing[];
+  incomingRequests?: FpoRequestRecipient[];
+  listingMatches?: ManufacturerListingMatch[];
+  fpoQuotes?: FpoMarketplaceQuote[];
+  procurementNotifications?: ProcurementNotification[];
+}
+
+function mapIngredient(r: any): SupplierIngredient {
+  return {
+    id: r.id,
+    ownerId: r.owner_id ?? undefined,
+    fpoId: r.fpo_id ?? r.owner_id ?? undefined,
+    name: r.name,
+    category: r.category,
+    grade: r.grade,
+    lotId: r.lot_id,
+    availableKg: Number(r.available_kg ?? 0),
+    reservedKg: Number(r.reserved_kg ?? 0),
+    minOrderKg: Number(r.min_order_kg ?? 0),
+    pricePerKg: Number(r.price_per_kg ?? 0),
+    unit: r.unit ?? 'kg',
+    status: r.status ?? 'Available',
+    origin: r.origin ?? '',
+    leadTime: r.lead_time ?? '2–3 working days',
+    estimatedDeliveryDays: r.estimated_delivery_days != null ? Number(r.estimated_delivery_days) : undefined,
+    serviceableLocations: Array.isArray(r.serviceable_locations) ? r.serviceable_locations : undefined,
+    validUntil: r.valid_until ?? '',
+    image: r.image ?? '',
+    description: r.description ?? '',
+    lastUpdated: r.last_updated ?? '',
+  };
+}
+
+function mapQuotation(r: any): QuotationRequest {
+  return {
+    id: r.id,
+    ownerId: r.owner_id ?? undefined,
+    fpoId: r.fpo_id ?? r.owner_id ?? undefined,
+    requestId: r.request_id ?? undefined,
+    ingredientId: r.ingredient_id ?? undefined,
+    manufacturerName: r.manufacturer_name,
+    location: r.location,
+    ingredientName: r.ingredient_name,
+    grade: r.grade,
+    quantityKg: Number(r.quantity_kg),
+    unit: r.unit ?? undefined,
+    maxBudgetPerUnit: r.max_budget_per_unit != null ? Number(r.max_budget_per_unit) : undefined,
+    deliveryBy: r.delivery_by,
+    deadline: r.deadline,
+    timeRemaining: r.time_remaining,
+    packaging: r.packaging,
+    status: r.status,
+    qualityRequirements: Array.isArray(r.quality_requirements) ? r.quality_requirements : [],
+    manufacturerNote: r.manufacturer_note ?? '',
+    offeredPricePerKg: r.offered_price_per_kg != null ? Number(r.offered_price_per_kg) : undefined,
+    deliveryCharge: r.delivery_charge != null ? Number(r.delivery_charge) : undefined,
+    paymentTerms: r.payment_terms ?? undefined,
+  };
+}
+
+function mapSupplierOrder(r: any): SupplierOrder {
+  return {
+    id: r.id,
+    ownerId: r.owner_id ?? undefined,
+    fpoId: r.fpo_id ?? undefined,
+    fpoName: r.fpo_name ?? undefined,
+    requestId: r.request_id ?? undefined,
+    ingredientId: r.ingredient_id ?? undefined,
+    manufacturerName: r.manufacturer_name,
+    address: r.address,
+    createdDate: r.created_date,
+    deliveryBy: r.delivery_by,
+    ingredientName: r.ingredient_name,
+    grade: r.grade,
+    lotId: r.lot_id,
+    quantityKg: Number(r.quantity_kg),
+    unit: r.unit ?? undefined,
+    pricePerKg: Number(r.price_per_kg),
+    deliveryCharge: Number(r.delivery_charge),
+    totalValue: Number(r.total_value),
+    paymentTerms: r.payment_terms,
+    status: r.status,
+    image: r.image,
+    splitGroupId: r.split_group_id ?? undefined,
+    idempotencyKey: r.idempotency_key ?? undefined,
+  };
+}
+
+function mapProcurementRequest(r: any): ProcurementRequirement {
+  return {
+    id: r.id,
+    manufacturerId: r.manufacturer_id ?? undefined,
+    rawMaterial: r.raw_material,
+    unit: r.unit === 'L' ? 'L' : 'kg',
+    requiredQuantity: Number(r.required_quantity),
+    qualityGrade: r.quality_grade,
+    maxPricePerUnit: Number(r.max_price_per_unit),
+    requiredDeliveryDate: r.required_delivery_date,
+    deliveryAddress: r.delivery_address,
+    deliveryCityState: r.delivery_city_state ?? '',
+    notes: r.notes ?? '',
+    status: r.status ?? 'EVALUATED',
+    createdAt: r.created_at ?? undefined,
+    updatedAt: r.updated_at ?? undefined,
+  };
+}
+
+function mapShipment(r: any): ShipmentTracking {
+  return {
+    id: r.id,
+    orderId: r.order_id,
+    buyerName: r.buyer_name,
+    ingredientSummary: r.ingredient_summary,
+    origin: r.origin,
+    destination: r.destination,
+    dispatchedDate: r.dispatched_date,
+    expectedDate: r.expected_date,
+    vehicleRef: r.vehicle_ref,
+    packages: r.packages,
+    status: r.status,
+    currentStepIndex: Number(r.current_step_index ?? 0),
+    steps: Array.isArray(r.steps) ? r.steps : [],
+  };
+}
+
+function mapQuality(r: any): QualityRecord {
+  return {
+    id: r.id,
+    ingredientName: r.ingredient_name,
+    lotId: r.lot_id,
+    origin: r.origin,
+    inspectionDate: r.inspection_date,
+    moisturePct: r.moisture_pct,
+    gradeResult: r.grade_result,
+    certificateNo: r.certificate_no,
+    status: r.status,
+    image: r.image,
+    inspector: r.inspector,
+    notes: r.notes,
+  };
+}
+
+function mapInvoice(r: any): InvoiceRecord {
+  return {
+    id: r.id,
+    buyerName: r.buyer_name,
+    poId: r.po_id,
+    amount: Number(r.amount),
+    dueLabel: r.due_label,
+    status: r.status,
+    issuedDate: r.issued_date,
+    gstin: r.gstin,
+  };
+}
+
+function mapBatch(r: any): ProductionBatch {
+  return {
+    id: r.id,
+    productName: r.product_name,
+    recipeVersion: r.recipe_version,
+    targetKg: Number(r.target_kg),
+    actualKg: Number(r.actual_kg ?? 0),
+    operator: r.operator,
+    startedAt: r.started_at,
+    status: r.status,
+    validations: Array.isArray(r.validations) ? r.validations : [],
+    lotsUsed: Array.isArray(r.lots_used) ? r.lots_used : [],
+    isDraft: r.is_draft != null ? Boolean(r.is_draft) : undefined,
+    batchType: r.batch_type ?? undefined,
+    productId: r.product_id ?? undefined,
+    recipeId: r.recipe_id ?? undefined,
+    productionLocation: r.production_location ?? undefined,
+    productionNotes: r.production_notes ?? undefined,
+    timezone: r.timezone ?? undefined,
+    team: r.team && typeof r.team === 'object' && Object.keys(r.team).length > 0 ? r.team : undefined,
+    allocations: Array.isArray(r.allocations) && r.allocations.length > 0 ? r.allocations : undefined,
+    stages: Array.isArray(r.stages) && r.stages.length > 0 ? r.stages : undefined,
+    curing: r.curing && typeof r.curing === 'object' && Object.keys(r.curing).length > 0 ? r.curing : undefined,
+    qualityPlan: Array.isArray(r.quality_plan) && r.quality_plan.length > 0 ? r.quality_plan : undefined,
+    packagingPlan:
+      r.packaging_plan && typeof r.packaging_plan === 'object' && Object.keys(r.packaging_plan).length > 0
+        ? r.packaging_plan
+        : undefined,
+    packagingLines: Array.isArray(r.packaging_lines) && r.packaging_lines.length > 0 ? r.packaging_lines : undefined,
+    reconciliation:
+      r.reconciliation && typeof r.reconciliation === 'object' && Object.keys(r.reconciliation).length > 0
+        ? r.reconciliation
+        : undefined,
+    releaseRecord:
+      r.release_record && typeof r.release_record === 'object' && Object.keys(r.release_record).length > 0
+        ? r.release_record
+        : undefined,
+    manufacturingDate: r.manufacturing_date ? String(r.manufacturing_date).slice(0, 10) : undefined,
+    expiryDate: r.expiry_date ? String(r.expiry_date).slice(0, 10) : undefined,
+    releasedAt: r.released_at ?? undefined,
+    releasedBy: r.released_by ?? undefined,
+    publishedToShop: r.published_to_shop != null ? Boolean(r.published_to_shop) : undefined,
+    materialReturns: Array.isArray(r.material_returns) && r.material_returns.length > 0 ? r.material_returns : undefined,
+    timelineEvents: Array.isArray(r.timeline_events) && r.timeline_events.length > 0 ? r.timeline_events : undefined,
+    dates: r.dates && typeof r.dates === 'object' && Object.keys(r.dates).length > 0 ? r.dates : undefined,
+    statusHistory:
+      Array.isArray(r.status_history) && r.status_history.length > 0 ? r.status_history : undefined,
+  };
+}
+
+function mapFinishedInventoryLot(r: any): FinishedBatchInventoryLot {
+  return {
+    id: String(r.id),
+    batchId: String(r.batch_id),
+    productId: String(r.product_id),
+    productName: r.product_name ?? '',
+    jarSize: r.jar_size ?? '500 g',
+    jarGrams: Number(r.jar_grams ?? 500),
+    acceptedJars: Number(r.accepted_jars ?? 0),
+    reservedJars: Number(r.reserved_jars ?? 0),
+    soldJars: Number(r.sold_jars ?? 0),
+    sellingPrice: Number(r.selling_price ?? 249),
+    manufacturingDate: r.manufacturing_date ? String(r.manufacturing_date).slice(0, 10) : '',
+    expiryDate: r.expiry_date ? String(r.expiry_date).slice(0, 10) : '',
+    batchCode: r.batch_code ?? String(r.batch_id),
+    labelVersion: r.label_version ?? '',
+    storageInstructions: r.storage_instructions ?? '',
+    shelfLifeLabel: r.shelf_life_label ?? '',
+    releasedAt: r.released_at ?? new Date().toISOString(),
+    releasedBy: r.released_by ?? '',
+    publishedToShop: Boolean(r.published_to_shop),
+    publishedAt: r.published_at ?? undefined,
+    status: r.status ?? 'Released',
+    statusReason: r.status_reason ?? undefined,
+  };
+}
+
+function mapInventoryLot(r: any): ManufacturerInventoryLot {
+  return {
+    id: String(r.id),
+    materialName: r.material_name,
+    supplierName: r.supplier_name,
+    lotId: r.lot_id,
+    availableQty: Number(r.available_qty ?? 0),
+    reservedQty: Number(r.reserved_qty ?? 0),
+    unit: r.unit ?? 'kg',
+    purchaseDate: r.purchase_date ? String(r.purchase_date).slice(0, 10) : '',
+    dispatchDate: r.dispatch_date ? String(r.dispatch_date).slice(0, 10) : undefined,
+    receivedDate: r.received_date ? String(r.received_date).slice(0, 10) : '',
+    inspectionDate: r.inspection_date ? String(r.inspection_date).slice(0, 10) : '',
+    acceptanceDate: r.acceptance_date ? String(r.acceptance_date).slice(0, 10) : undefined,
+    expiryDate: r.expiry_date ? String(r.expiry_date).slice(0, 10) : undefined,
+    qualityStatus: r.quality_status ?? 'Accepted',
+    storageLocation: r.storage_location ?? 'Jeedimetla Store',
+  };
+}
+
+function mapPlantEmployee(r: any): PlantEmployee {
+  return {
+    id: String(r.id),
+    employeeCode: r.employee_code ?? '',
+    fullName: r.full_name,
+    role: r.role,
+    shift: r.shift ?? 'Morning Shift (06:00 - 14:00)',
+    unitName: r.unit_name ?? 'Jeedimetla Unit A',
+    isActive: r.is_active != null ? Boolean(r.is_active) : true,
+  };
+}
+
+function mapFinishedGood(r: any): FinishedGoodSku {
+  return {
+    id: r.id,
+    name: r.name,
+    sku: r.sku,
+    jarSize: r.jar_size,
+    inStockJars: Number(r.in_stock_jars),
+    reservedJars: Number(r.reserved_jars),
+    sellingPrice: Number(r.selling_price),
+    batchRef: r.batch_ref,
+    status: r.status,
+  };
+}
+
+function mapMfgComplaint(r: any): ManufacturerComplaint {
+  return {
+    id: r.id,
+    productName: r.product_name,
+    quote: r.quote,
+    suggestedCategory: r.suggested_category,
+    linkedBatch: r.linked_batch,
+    severity: r.severity,
+    customerCity: r.customer_city,
+    date: r.date_label,
+  };
+}
+
+/** Retired legacy table: no request is sent; the result carries the same error shape the missing table gave before. */
+function retiredLegacyTable(_table: string): Promise<{ data: any[] | null; error: { message: string } | null }> {
+  return Promise.resolve({ data: null, error: { message: 'Legacy table retired; use the new_* backend.' } });
+}
+
+function mapAuditLog(r: any): AuditLogEntry {
+  return {
+    id: r.id,
+    actor: r.actor,
+    action: r.action,
+    targetId: r.target_id,
+    timestamp: r.timestamp_label,
+  };
+}
+
+function mapConversation(r: any): Conversation {
+  return {
+    id: r.id,
+    initials: r.initials,
+    partyName: r.party_name,
+    lastMessage: r.last_message,
+    timestamp: r.timestamp_label,
+    unreadCount: Number(r.unread_count ?? 0),
+    linkedRecordId: r.linked_record_id,
+    linkedRecordType: r.linked_record_type,
+    roleContext: r.role_context,
+  };
+}
+
+function mapChatMessage(r: any): ChatMessage {
+  return {
+    id: r.id,
+    conversationId: r.conversation_id,
+    from: r.sender_side,
+    text: r.text,
+    time: r.time_label,
+    state: r.state ?? undefined,
+    attachmentType: r.attachment_type ?? undefined,
+    attachmentTitle: r.attachment_title ?? undefined,
+    attachmentSubtitle: r.attachment_subtitle ?? undefined,
+    attachmentImage: r.attachment_image ?? undefined,
+  };
+}
+
+function mapNotification(r: any): AppNotification {
+  return {
+    id: r.id,
+    role: r.role,
+    icon: r.icon,
+    title: r.title,
+    body: r.body,
+    time: r.time_label,
+    targetRoute: r.target_route,
+    unread: Boolean(r.unread),
+  };
+}
+
+function mapFpoListing(r: any): FpoProductListing {
+  return {
+    id: String(r.id),
+    fpoId: String(r.fpo_id),
+    fpoName: r.fpo_name ?? 'Registered FPO',
+    rawMaterial: r.raw_material ?? '',
+    category: r.category ?? 'Fruit & vegetables',
+    qualityGrade: r.quality_grade ?? 'Grade A',
+    unit: r.unit === 'L' || r.unit === 'quintal' ? r.unit : 'kg',
+    availableQuantity: Number(r.available_quantity ?? 0),
+    reservedQuantity: Number(r.reserved_quantity ?? 0),
+    minOrderQuantity: Number(r.min_order_quantity ?? 25),
+    pricePerUnit: Number(r.price_per_unit ?? 0),
+    harvestAvailableDate: r.harvest_available_date ?? '',
+    expectedDeliveryDays: Number(r.expected_delivery_days ?? 3),
+    expectedDeliveryLabel: r.expected_delivery_label ?? '2–3 working days',
+    pickupDeliveryLocations: Array.isArray(r.pickup_delivery_locations) ? r.pickup_delivery_locations : [],
+    origin: r.origin ?? '',
+    lotId: r.lot_id ?? '',
+    description: r.description ?? '',
+    productImages: Array.isArray(r.product_images) ? r.product_images : [],
+    qualityCertificates: Array.isArray(r.quality_certificates) ? r.quality_certificates : [],
+    expiresAt: r.expires_at ? String(r.expires_at).slice(0, 10) : '',
+    status: r.status ?? 'ACTIVE',
+    linkedIngredientId: r.linked_ingredient_id ?? undefined,
+    verificationStatus: r.verification_status ?? undefined,
+    docsVerified: r.docs_verified != null ? Boolean(r.docs_verified) : undefined,
+    fpoCity: r.fpo_city ?? undefined,
+    fpoDistrict: r.fpo_district ?? undefined,
+    fpoState: r.fpo_state ?? undefined,
+    fssaiOrRegNo: r.fssai_or_reg_no ?? undefined,
+    contactPerson: r.contact_person ?? undefined,
+    mobile: r.mobile ?? undefined,
+    createdAt: r.created_at ?? undefined,
+    updatedAt: r.updated_at ?? undefined,
+  };
+}
+
+function mapFpoRequestRecipient(r: any): FpoRequestRecipient {
+  return {
+    id: String(r.id),
+    requestId: String(r.request_id),
+    manufacturerId: String(r.manufacturer_id),
+    manufacturerName: r.manufacturer_name ?? 'Manufacturer',
+    fpoId: String(r.fpo_id),
+    fpoName: r.fpo_name ?? 'Registered FPO',
+    matchedListingId: r.matched_listing_id ?? undefined,
+    matchedIngredientId: r.matched_ingredient_id ?? undefined,
+    rawMaterial: r.raw_material ?? '',
+    qualityGrade: r.quality_grade ?? 'Grade A',
+    requiredQuantity: Number(r.required_quantity ?? 0),
+    unit: r.unit === 'L' ? 'L' : 'kg',
+    maxPricePerUnit: Number(r.max_price_per_unit ?? 0),
+    requiredDeliveryDate: r.required_delivery_date ?? '',
+    deliveryAddress: r.delivery_address ?? '',
+    deliveryCityState: r.delivery_city_state ?? '',
+    notes: r.notes ?? '',
+    matchScore: Number(r.match_score ?? 0),
+    eligibilityStatus: r.eligibility_status ?? 'eligible',
+    eligibilitySummary: r.eligibility_summary ?? '',
+    status: r.status ?? 'NEW',
+    supplierNote: r.supplier_note ?? '',
+    createdAt: r.created_at ?? undefined,
+    updatedAt: r.updated_at ?? undefined,
+  };
+}
+
+function mapListingMatch(r: any): ManufacturerListingMatch {
+  return {
+    id: String(r.id),
+    listingId: String(r.listing_id),
+    fpoId: String(r.fpo_id),
+    fpoName: r.fpo_name ?? 'Registered FPO',
+    requestId: String(r.request_id),
+    manufacturerId: String(r.manufacturer_id),
+    rawMaterial: r.raw_material ?? '',
+    matchScore: Number(r.match_score ?? 0),
+    eligibilityStatus: r.eligibility_status ?? 'eligible',
+    matchSummary: r.match_summary ?? '',
+    notified: Boolean(r.notified),
+    createdAt: r.created_at ?? undefined,
+  };
+}
+
+function mapFpoQuote(r: any): FpoMarketplaceQuote {
+  return {
+    id: String(r.id),
+    requestId: r.request_id ?? undefined,
+    recipientId: r.recipient_id ?? undefined,
+    listingId: r.listing_id ?? undefined,
+    manufacturerId: String(r.manufacturer_id),
+    manufacturerName: r.manufacturer_name ?? 'Manufacturer',
+    fpoId: String(r.fpo_id),
+    fpoName: r.fpo_name ?? 'Registered FPO',
+    initiatedBy: r.initiated_by === 'supplier' ? 'supplier' : 'manufacturer',
+    rawMaterial: r.raw_material ?? '',
+    qualityGrade: r.quality_grade ?? 'Grade A',
+    quantity: Number(r.quantity ?? 0),
+    unit: r.unit === 'L' || r.unit === 'quintal' ? r.unit : 'kg',
+    targetPricePerUnit: r.target_price_per_unit != null ? Number(r.target_price_per_unit) : undefined,
+    quotedPricePerUnit: r.quoted_price_per_unit != null ? Number(r.quoted_price_per_unit) : undefined,
+    deliveryCharge: Number(r.delivery_charge ?? 0),
+    deliveryBy: r.delivery_by ?? '',
+    packaging: r.packaging ?? '',
+    paymentTerms: r.payment_terms ?? '',
+    notes: r.notes ?? '',
+    status: r.status ?? 'REQUESTED',
+    createdAt: r.created_at ?? undefined,
+    updatedAt: r.updated_at ?? undefined,
+  };
+}
+
+function mapProcurementNotification(r: any): ProcurementNotification {
+  return {
+    id: String(r.id),
+    recipientUserId: String(r.recipient_user_id),
+    recipientRole: r.recipient_role === 'supplier' ? 'supplier' : 'manufacturer',
+    eventType: r.event_type,
+    title: r.title ?? '',
+    body: r.body ?? '',
+    targetRoute: r.target_route ?? '/shared/notifications',
+    referenceId: r.reference_id ?? undefined,
+    isRead: Boolean(r.is_read),
+    createdAt: r.created_at ?? new Date().toISOString(),
+  };
+}
+
+/** Maps a row of the live `notifications` table (written by new_notify) to the procurement-notification shape the UI uses. */
+function mapNewNotificationAsProcurement(r: any): ProcurementNotification {
+  return {
+    id: String(r.id),
+    recipientUserId: String(r.user_id),
+    recipientRole: r.role === 'supplier' ? 'supplier' : 'manufacturer',
+    eventType: (r.notification_type ?? 'GENERAL') as ProcurementNotification['eventType'],
+    title: r.title ?? '',
+    body: r.body ?? '',
+    targetRoute: r.target_route ?? '/shared/notifications',
+    referenceId: r.order_id ?? undefined,
+    isRead: !r.unread,
+    createdAt: r.created_at ?? new Date().toISOString(),
+  };
+}
+
+export const b2bSupabaseRepository = {
+  isConfigured(): boolean {
+    return isSupabaseConfigured();
+  },
+
+  async hydrateNotifications(): Promise<AppNotification[] | null> {
+    if (!supabase) return null;
+    try {
+      const { data: userRes } = await supabase.auth.getUser();
+      if (!userRes.user) return null;
+      // Notifications are read directly under RLS (own rows only) for every role. The supplier-only
+      // new-procurement inbox action is not used here: it refused manufacturers with 403.
+      const { data, error } = await supabase
+        .from('notifications')
+        .select('*')
+        .eq('user_id', userRes.user.id)
+        .order('created_at', { ascending: false });
+      if (error || !data) return null;
+      return data.map(mapNotification);
+    } catch {
+      return null;
+    }
+  },
+
+  async hydrateB2BState(): Promise<B2BSyncPayload> {
+    if (!supabase) return {};
+    try {
+      const { data: userRes } = await supabase.auth.getUser();
+      if (!userRes.user) return {};
+
+      const [
+        ingRes,
+        qtRes,
+        poRes,
+        shpRes,
+        qcRes,
+        invRes,
+        batRes,
+        fgRes,
+        cmpRes,
+        audRes,
+        convRes,
+        msgRes,
+        notifRes,
+        procReqRes,
+      ] = await Promise.all([
+        retiredLegacyTable('supplier_ingredients'),
+        retiredLegacyTable('quotations'),
+        retiredLegacyTable('supplier_orders'),
+        retiredLegacyTable('shipments'),
+        retiredLegacyTable('quality_records'),
+        retiredLegacyTable('invoices'),
+        retiredLegacyTable('production_batches'),
+        retiredLegacyTable('finished_goods'),
+        retiredLegacyTable('manufacturer_complaints'),
+        retiredLegacyTable('audit_logs'),
+        retiredLegacyTable('conversations'),
+        retiredLegacyTable('chat_messages'),
+        supabase.from('notifications').select('*').order('created_at', { ascending: false }),
+        retiredLegacyTable('procurement_requests'),
+      ]);
+
+      // Optional Phase 1 & Phase 2 production tables (gracefully ignored if migration has not run yet)
+      let pickleRecipes: PickleRecipe[] | undefined;
+      let inventoryLots: ManufacturerInventoryLot[] | undefined;
+      let plantEmployees: PlantEmployee[] | undefined;
+      let finishedInventoryLots: FinishedBatchInventoryLot[] | undefined;
+      let digitizedNotebooks: NotebookDigitizationRecord[] | undefined;
+      let dateHistoryByBatch: Record<string, BatchDateHistoryEntry[]> = {};
+      let timelineByBatch: Record<string, BatchTimelineEvent[]> = {};
+
+      try {
+        const [recRes, recIngRes, recStgRes, lotsRes, empRes, dhRes, finLotsRes, evtRes, nbRes] = await Promise.all([
+          retiredLegacyTable('pickle_recipes'),
+          retiredLegacyTable('recipe_ingredients'),
+          retiredLegacyTable('recipe_stages'),
+          retiredLegacyTable('manufacturer_inventory_lots'),
+          retiredLegacyTable('manufacturer_employees'),
+          retiredLegacyTable('batch_date_history'),
+          retiredLegacyTable('finished_inventory_lots'),
+          retiredLegacyTable('batch_timeline_events'),
+          retiredLegacyTable('notebook_digitizations'),
+        ]);
+
+        if (!recRes.error && Array.isArray(recRes.data) && recRes.data.length > 0) {
+          const ingRows = !recIngRes.error && Array.isArray(recIngRes.data) ? recIngRes.data : [];
+          const stgRows = !recStgRes.error && Array.isArray(recStgRes.data) ? recStgRes.data : [];
+          pickleRecipes = recRes.data.map((r: any) => ({
+            id: String(r.id),
+            productId: r.product_id,
+            productName: r.product_name,
+            recipeName: r.recipe_name,
+            version: r.version,
+            approvalStatus: r.approval_status,
+            baseYieldKg: Number(r.base_yield_kg ?? 50),
+            curingRequired: Boolean(r.curing_required),
+            curingMethod: r.curing_method ?? 'Not Applicable',
+            defaultCuringDays: Number(r.default_curing_days ?? 0),
+            shelfLifeMonths: Number(r.shelf_life_months ?? 12),
+            shelfLifeLabel: r.shelf_life_label ?? `${Number(r.shelf_life_months ?? 12)} months from packaging`,
+            qualityChecks: Array.isArray(r.quality_checks) ? r.quality_checks : [],
+            defaultPackaging: r.default_packaging ?? {},
+            ingredients: ingRows
+              .filter((ri: any) => ri.recipe_id === r.id)
+              .map((ri: any) => ({
+                id: String(ri.id),
+                ingredientName: ri.ingredient_name,
+                quantity: Number(ri.quantity),
+                unit: ri.unit,
+                isOptional: Boolean(ri.is_optional),
+                sortOrder: Number(ri.sort_order ?? 0),
+              })),
+            stages: stgRows
+              .filter((rs: any) => rs.recipe_id === r.id)
+              .map((rs: any) => ({
+                id: String(rs.id),
+                stageNumber: Number(rs.stage_number),
+                title: rs.title,
+                description: rs.description ?? '',
+                defaultDurationHours: Number(rs.default_duration_hours ?? 2),
+                requiresSupervisorVerification: Boolean(rs.requires_supervisor_verification),
+              })),
+            notes: r.notes ?? '',
+          }));
+        }
+
+        if (!lotsRes.error && Array.isArray(lotsRes.data) && lotsRes.data.length > 0) {
+          inventoryLots = lotsRes.data.map(mapInventoryLot);
+        }
+        if (!empRes.error && Array.isArray(empRes.data) && empRes.data.length > 0) {
+          plantEmployees = empRes.data.map(mapPlantEmployee);
+        }
+        if (!dhRes.error && Array.isArray(dhRes.data)) {
+          for (const d of dhRes.data) {
+            const bid = String(d.batch_id);
+            if (!dateHistoryByBatch[bid]) dateHistoryByBatch[bid] = [];
+            dateHistoryByBatch[bid].push({
+              id: String(d.id),
+              domain: d.domain,
+              eventLabel: d.event_label,
+              dateKind: d.date_kind,
+              recordedAt: d.recorded_at,
+              actorName: d.actor_name ?? '',
+              note: d.note ?? undefined,
+            });
+          }
+        }
+        if (!finLotsRes.error && Array.isArray(finLotsRes.data)) {
+          finishedInventoryLots = finLotsRes.data.map(mapFinishedInventoryLot);
+        }
+        if (!evtRes.error && Array.isArray(evtRes.data)) {
+          for (const ev of evtRes.data) {
+            const bid = String(ev.batch_id);
+            if (!timelineByBatch[bid]) timelineByBatch[bid] = [];
+            timelineByBatch[bid].push({
+              id: String(ev.id),
+              batchId: bid,
+              eventType: ev.event_type ?? '',
+              actorName: ev.actor_name ?? '',
+              actorRole: ev.actor_role ?? '',
+              recordedAt: ev.recorded_at ?? new Date().toISOString(),
+              previousValue: ev.previous_value ?? '',
+              newValue: ev.new_value ?? '',
+              reason: ev.reason ?? '',
+            });
+          }
+        }
+        if (!nbRes.error && Array.isArray(nbRes.data)) {
+          digitizedNotebooks = nbRes.data.map((r: any) => {
+            const rawStatus = r.approval_status;
+            const approvalStatus =
+              rawStatus === 'Approved' || rawStatus === 'Rejected'
+                ? rawStatus
+                : 'Pending Approval';
+            return {
+              id: String(r.id),
+              title: String(r.title ?? 'Handwritten Sales Register'),
+              sourceFileName: String(r.source_file_name ?? ''),
+              mimeType: String(r.mime_type ?? 'image/jpeg'),
+              detectedColumns: Array.isArray(r.detected_columns) ? r.detected_columns : [],
+              entries: Array.isArray(r.entries) ? r.entries : [],
+              reportedTotalQty: r.reported_total_qty ?? '',
+              reportedTotalSales: r.reported_total_sales ?? '',
+              calculatedTotalQty: Number(r.calculated_total_qty ?? 0),
+              calculatedTotalSales: Number(r.calculated_total_sales ?? 0),
+              confirmedBy: String(r.confirmed_by ?? ''),
+              createdAt: String(r.created_at ?? new Date().toISOString()),
+              approvalStatus,
+              approvedBy: r.approved_by ?? undefined,
+              approvedAt: r.approved_at ?? undefined,
+              approvalNote: r.approval_note ?? undefined,
+              approvalHistory: Array.isArray(r.approval_history) ? r.approval_history : [],
+              sourceFingerprint: r.source_fingerprint ?? undefined,
+            };
+          });
+        }
+      } catch {
+        // Optional Phase 1/2 tables not migrated yet; client seed defaults remain active
+      }
+
+      const mappedBatches =
+        !batRes.error && batRes.data && batRes.data.length > 0
+          ? batRes.data.map((r: any) => {
+              const b = mapBatch(r);
+              if (dateHistoryByBatch[b.id]?.length) {
+                b.dateHistory = dateHistoryByBatch[b.id];
+              }
+              if (timelineByBatch[b.id]?.length) {
+                b.timelineEvents = timelineByBatch[b.id];
+              }
+              return b;
+            })
+          : undefined;
+
+      return {
+        supplierIngredients: !ingRes.error && ingRes.data && ingRes.data.length > 0 ? ingRes.data.map(mapIngredient) : undefined,
+        quotations: !qtRes.error && qtRes.data && qtRes.data.length > 0 ? qtRes.data.map(mapQuotation) : undefined,
+        supplierOrders: !poRes.error && poRes.data && poRes.data.length > 0 ? poRes.data.map(mapSupplierOrder) : undefined,
+        shipments: !shpRes.error && shpRes.data && shpRes.data.length > 0 ? shpRes.data.map(mapShipment) : undefined,
+        qualityRecords: !qcRes.error && qcRes.data && qcRes.data.length > 0 ? qcRes.data.map(mapQuality) : undefined,
+        invoices: !invRes.error && invRes.data && invRes.data.length > 0 ? invRes.data.map(mapInvoice) : undefined,
+        batches: mappedBatches,
+        pickleRecipes,
+        inventoryLots,
+        plantEmployees,
+        finishedGoods: !fgRes.error && fgRes.data && fgRes.data.length > 0 ? fgRes.data.map(mapFinishedGood) : undefined,
+        finishedInventoryLots,
+        digitizedNotebooks,
+        manufacturerComplaints: !cmpRes.error && cmpRes.data && cmpRes.data.length > 0 ? cmpRes.data.map(mapMfgComplaint) : undefined,
+        auditLogs: !audRes.error && audRes.data && audRes.data.length > 0 ? audRes.data.map(mapAuditLog) : undefined,
+        conversations: !convRes.error && convRes.data && convRes.data.length > 0 ? convRes.data.map(mapConversation) : undefined,
+        chatMessages: !msgRes.error && msgRes.data && msgRes.data.length > 0 ? msgRes.data.map(mapChatMessage) : undefined,
+        notifications: !notifRes.error && Array.isArray(notifRes.data) ? notifRes.data.map(mapNotification) : undefined,
+        procurementRequests:
+          !procReqRes.error && procReqRes.data ? procReqRes.data.map(mapProcurementRequest) : undefined,
+      };
+    } catch {
+      return {};
+    }
+  },
+
+  async publishBatchToShopRemote(params: {
+    batchId: string;
+    actorName: string;
+    actorRole: 'QA Inspector' | 'Supervisor';
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!supabase) return { ok: true };
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      if (!sess.session?.access_token) return { ok: true };
+      const { error } = await supabase.rpc('publish_batch_to_shop', {
+        p_batch_id: params.batchId,
+        p_actor_name: params.actorName,
+        p_actor_role: params.actorRole,
+      });
+      if (error && !error.message?.includes('publish_batch_to_shop')) {
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  },
+
+  async consumeShopInventoryFefoRemote(
+    items: Array<{ productId: string; sizeLabel: string; quantity: number }>
+  ): Promise<void> {
+    if (!supabase) return;
+    try {
+      for (const item of items) {
+        await supabase.rpc('consume_shop_inventory_fefo', {
+          p_product_id: item.productId,
+          p_jar_size: item.sizeLabel,
+          p_quantity: item.quantity,
+        });
+      }
+    } catch {
+      // Graceful fallback when RPC not yet migrated
+    }
+  },
+
+  async updateComplaintSeverity(
+    id: string,
+    severity: ManufacturerComplaint['severity'],
+    suggestedCategory?: string
+  ): Promise<void> {
+    if (!supabase) return;
+    const patch: Record<string, unknown> = { severity };
+    if (suggestedCategory) patch.suggested_category = suggestedCategory;
+    await supabase.from('manufacturer_complaints').update(patch).eq('id', id);
+  },
+
+  async sendChatMessage(msg: ChatMessage): Promise<void> {
+    if (!supabase) return;
+    const { data: userRes } = await supabase.auth.getUser();
+    if (!userRes.user) return;
+    await supabase.from('chat_messages').insert({
+      id: msg.id,
+      conversation_id: msg.conversationId,
+      sender_user_id: userRes.user.id,
+      sender_side: msg.from,
+      text: msg.text,
+      time_label: msg.time,
+      state: msg.state ?? 'Sent',
+      attachment_type: msg.attachmentType ?? null,
+      attachment_title: msg.attachmentTitle ?? null,
+      attachment_subtitle: msg.attachmentSubtitle ?? null,
+      attachment_image: msg.attachmentImage ?? null,
+    });
+    await supabase
+      .from('conversations')
+      .update({ last_message: msg.text, timestamp_label: msg.time, unread_count: 0 })
+      .eq('id', msg.conversationId);
+  },
+
+  async markNotificationRead(id: string): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('notifications').update({ unread: false }).eq('id', id);
+  },
+
+  async markAllNotificationsRead(role: Role): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('notifications').update({ unread: false }).eq('role', role);
+  },
+
+  /* ============================================================================
+   * TWO-WAY MARKETPLACE REPOSITORY METHODS & REALTIME
+   * ============================================================================ */
+  subscribeToMarketplaceRealtime(
+    userId: string,
+    onEvent: (event: {
+      table: string;
+      eventType?: string;
+      notification?: ProcurementNotification;
+    }) => void
+  ): () => void {
+    if (!supabase || !userId) return () => {};
+
+    const seenNotifIds = new Set<string>();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingTable = '';
+
+    const emitDebounced = (table: string, eventType?: string, notification?: ProcurementNotification) => {
+      if (notification?.id) {
+        if (seenNotifIds.has(notification.id)) {
+          notification = undefined;
+        } else {
+          seenNotifIds.add(notification.id);
+        }
+      }
+      pendingTable = table;
+      if (notification) {
+        onEvent({ table, eventType, notification });
+        return;
+      }
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        onEvent({ table: pendingTable, eventType });
+      }, 200);
+    };
+
+    const channel = supabase
+      .channel(createUniqueRealtimeTopic(`picklepro-marketplace-${userId}`))
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'notifications', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const notif =
+            payload.eventType === 'INSERT' && payload.new && typeof payload.new === 'object'
+              ? mapNewNotificationAsProcurement(payload.new)
+              : undefined;
+          emitDebounced('notifications', payload.eventType, notif);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'new_purchase_orders' },
+        (payload) => emitDebounced('new_purchase_orders', payload.eventType)
+      )
+      .subscribe();
+
+    return () => {
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (supabase) {
+        supabase.removeChannel(channel).catch(() => {});
+      }
+    };
+  },
+
+  async upsertNotebookDigitization(record: NotebookDigitizationRecord): Promise<void> {
+    if (!supabase) return;
+    const baseRow = {
+      id: record.id,
+      title: record.title,
+      source_file_name: record.sourceFileName,
+      mime_type: record.mimeType,
+      detected_columns: record.detectedColumns,
+      entries: record.entries,
+      reported_total_qty: record.reportedTotalQty ?? '',
+      reported_total_sales: record.reportedTotalSales ?? '',
+      calculated_total_qty: record.calculatedTotalQty,
+      calculated_total_sales: record.calculatedTotalSales,
+      confirmed_by: record.confirmedBy,
+      created_at: record.createdAt,
+    };
+    const { error } = await supabase.from('notebook_digitizations').upsert({
+      ...baseRow,
+      approval_status: record.approvalStatus,
+      approved_by: record.approvedBy ?? '',
+      approved_at: record.approvedAt ?? null,
+      approval_note: record.approvalNote ?? '',
+      approval_history: record.approvalHistory ?? [],
+      source_fingerprint: record.sourceFingerprint ?? '',
+      pdf_session_id: record.pdfSessionId ?? null,
+      source_page_count: record.sourcePageCount ?? null,
+      source_pdf_storage_path: record.sourcePdfStoragePath ?? null,
+    });
+    if (error && (error.code === '42703' || error.code === 'PGRST204')) {
+      await supabase.from('notebook_digitizations').upsert(baseRow);
+    }
+  },
+
+  async upsertWholesaleShop(shop: WholesaleShopProspect): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('wholesale_shops').upsert({
+      id: shop.id,
+      shop_name: shop.shopName,
+      owner_name: shop.ownerName,
+      phone: shop.phone,
+      address: shop.address,
+      city: shop.city,
+      district: shop.district,
+      state: shop.state,
+      pin_code: shop.pinCode,
+      lat: shop.lat,
+      lng: shop.lng,
+      category: shop.category,
+      preferred_packet_sizes: shop.preferredPacketSizes,
+      preferred_products: shop.preferredProducts,
+      expected_order_qty: shop.expectedOrderQty,
+      payment_terms: shop.paymentTerms,
+      notes: shop.notes,
+      last_contact_date: shop.lastContactDate,
+      relationship_status: shop.relationshipStatus,
+      contact_history: shop.contactHistory,
+    });
+  },
+
+  async upsertRepackagingJob(job: RepackagingJob): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('repackaging_jobs').upsert({
+      id: job.id,
+      batch_id: job.batchId,
+      product_id: job.productId,
+      product_name: job.productName,
+      bulk_qty_used_kg: job.bulkQtyUsedKg,
+      packet_size_grams: job.packetSizeGrams,
+      planned_packets: job.plannedPackets,
+      actual_packets: job.actualPackets,
+      rejected_packets: job.rejectedPackets,
+      packaging_wastage_kg: job.packagingWastageKg,
+      remaining_bulk_kg: job.remainingBulkKg,
+      packaging_material_lot: job.packagingMaterialLot,
+      label_version: job.labelVersion,
+      batch_code: job.batchCode,
+      start_date: job.startDate,
+      completion_date: job.completionDate,
+      operator: job.operator,
+      supervisor: job.supervisor,
+      status: job.status,
+    });
+  },
+
+  async upsertWholesaleOffer(offer: WholesaleOffer): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('wholesale_offers').upsert({
+      id: offer.id,
+      shop_id: offer.shopId,
+      shop_name: offer.shopName,
+      product_id: offer.productId,
+      product_name: offer.productName,
+      batch_id: offer.batchId,
+      packet_size: offer.packetSize,
+      packet_count: offer.packetCount,
+      total_quantity_kg: offer.totalQuantityKg,
+      wholesale_price_per_packet: offer.wholesalePricePerPacket,
+      total_offer_value_inr: offer.totalOfferValueInr,
+      min_order_quantity: offer.minOrderQuantity,
+      validity_date: offer.validityDate,
+      delivery_estimate: offer.deliveryEstimate,
+      notes: offer.notes,
+      status: offer.status,
+    });
+  },
+
+  async upsertWholesaleOrder(order: WholesaleOrder): Promise<void> {
+    if (!supabase) return;
+    await supabase.from('wholesale_orders').upsert({
+      id: order.id,
+      offer_id: order.offerId ?? null,
+      shop_id: order.shopId,
+      shop_name: order.shopName,
+      product_id: order.productId,
+      product_name: order.productName,
+      batch_id: order.batchId,
+      packet_size: order.packetSize,
+      packet_count: order.packetCount,
+      total_quantity_kg: order.totalQuantityKg,
+      agreed_price_per_packet: order.agreedPricePerPacket,
+      total_value_inr: order.totalValueInr,
+      expected_delivery_date: order.expectedDeliveryDate,
+      status: order.status,
+      payment_terms: order.paymentTerms,
+      timeline: order.timeline,
+      updated_at: new Date().toISOString(),
+    });
+  },
+};
+
+
